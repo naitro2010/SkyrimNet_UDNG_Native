@@ -46,10 +46,7 @@ namespace plugin {
         logger::info("onPostLoad()");
     }
     bool AlwaysEligible(RE::Actor* actor) {
-        if (actor->IsChild()) {
-            return false;
-        }
-        return true;
+        return actor && !actor->IsChild();
     }
     bool ExecuteSpank(RE::Actor *,std::string) {
         logger::info("Executed Spank Action");
@@ -57,6 +54,50 @@ namespace plugin {
     }
 
     std::map<std::string, std::string> keyword_to_category;
+    std::set<std::string> registered_actions;
+
+    // ASCII letters and digits kept, whitespace becomes '_', everything else dropped.
+    std::string ToActionName(std::string_view name) {
+        std::string result;
+        for (unsigned char c : name) {
+            if (std::isalnum(c)) {
+                result += static_cast<char>(c);
+            } else if (std::isspace(c)) {
+                result += '_';
+            }
+        }
+        return result;
+    }
+
+    void RegisterDevice(RE::TESObjectARMO *armorInv, const std::string &category) {
+        auto formId = std::format("{:08X}", armorInv->GetFormID());
+        auto deviceName = ToActionName(armorInv->GetName());
+        if (deviceName.empty()) {
+            deviceName = formId;
+        }
+        auto action = std::format("EQUIP_{}_{}", category, deviceName);
+        if (!registered_actions.insert(action).second) {
+            action = std::format("{}_{}", action, formId);
+            registered_actions.insert(action);
+        }
+
+        auto execute = std::function<bool(RE::Actor *, std::string)>([armorInv](RE::Actor *actor, std::string json) {
+            if (!actor) {
+                return false;
+            }
+            auto engine = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            if (!engine) {
+                return false;
+            }
+            auto args = RE::MakeFunctionArguments(std::move(actor), RE::BSFixedString(json), static_cast<RE::TESForm *>(armorInv));
+            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback = nullptr;
+            engine->DispatchStaticCall("skynet_DeviousScript", "LockDeviceOnActor", args, callback);
+            return true;
+        });
+        auto desc = std::format("Lock a {} on a target actor", armorInv->GetName());
+        PublicRegisterCPPAction(action, desc, AlwaysEligible, execute, "", "CPP_NESTED_ACTION", 15, "{\"target\": \"Actor\"}", category,
+                                category, "");
+    }
     void GameEventHandler::onPostPostLoad() {
         
         logger::info("onPostPostLoad()");
@@ -89,6 +130,7 @@ namespace plugin {
                 keyword_to_category.insert_or_assign("zad_DeviousCollar", "COLLARS");
                 keyword_to_category.insert_or_assign("zad_DeviousArmCuffs", "ARM_CUFFS");
                 keyword_to_category.insert_or_assign("zad_DeviousLegCuffs", "LEG_CUFFS");
+                keyword_to_category.insert_or_assign("zad_DeviousAnkleShackles", "ANKLE_SHACKLES");
                 keyword_to_category.insert_or_assign("zad_DeviousGag", "GAGS");
                 keyword_to_category.insert_or_assign("zad_DeviousClamps", "PIERCINGS");
                 keyword_to_category.insert_or_assign("zad_DeviousPiercingsNipple", "PIERCINGS");
@@ -157,85 +199,25 @@ namespace plugin {
 
                     //if (auto DDE = RE::TESDataHandler::GetSingleton()->LookupLoadedModByName("Devious Devices - Expansion.esm")) {
                     for (auto armorInv: RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESObjectARMO>()) {
-                        if (armorInv == nullptr) {
+                        if (!armorInv || !armorInv->HasKeywordString("zad_InventoryDevice")) {
                             continue;
                         }
-                        RE::TESObjectARMO *renderArmor = nullptr;
-                        if (armorInv->HasKeywordString("zad_InventoryDevice")) {
-                            renderArmor = DeviousDevicesAPI::g_API->GetDeviceRender(armorInv);
-                        }
-                        auto armor = renderArmor;
+                        auto armor = DeviousDevicesAPI::g_API->GetDeviceRender(armorInv);
                         if (!armor) {
                             continue;
                         }
-                        bool found = true;
-                        for (auto &kc: keyword_to_category) {
-                            if (armor->HasKeywordString(kc.first) || armorInv->HasKeywordString(kc.first)) {
-                                std::string armorName(armorInv->GetName());
-                                armorName.erase(std::remove_if(armorName.begin(), armorName.end(),
-                                                               [](char c) { return !(std::isalnum(c) || std::isspace(c)); }),
-                                                armorName.end());
-                                std::string actionName(armorName);
-                                std::replace(actionName.begin(), actionName.end(), ' ', '_');
-                                std::string captured_category(kc.second);
-                                auto lambda = std::function<bool(RE::Actor * actor, std::string json)>(
-                                    [captured_category, armorInv](RE::Actor *actor, std::string json) {
-                                        if (actor && armorInv) {
-                                            auto args = RE::MakeFunctionArguments(std::move((RE::Actor *) actor),
-                                                                                  std::move(RE::BSFixedString(json)),
-                                                                                  std::move((RE::TESForm *) armorInv));
-                                            auto engine = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-                                            if (!engine) {
-                                                return false;
-                                            }
-                                            RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback = nullptr;
-
-                                            engine->DispatchStaticCall("skynet_DeviousScript", "LockDeviceOnActor", args, callback);
-                                            return true;
-                                        }
-                                        return false;
-                                    });
-                                std::string action = std::format("EQUIP_{}_{}", kc.second,actionName.c_str());
-                                std::string desc = std::format("Lock a {} on a target actor", armorName);
-
-                                PublicRegisterCPPAction(action, desc, AlwaysEligible, lambda, "", "CPP_NESTED_ACTION", 15,
-                                                        "{\"target\": \"Actor\"}", captured_category, captured_category, "");
-                                found = true;
+                        std::set<std::string> categories;
+                        for (auto &[keyword, category]: keyword_to_category) {
+                            if (armor->HasKeywordString(keyword) || armorInv->HasKeywordString(keyword)) {
+                                categories.insert(category);
                             }
                         }
-                        if (found == false) {
-                            std::string armorName(armorInv->GetName());
-                            armorName.erase(std::remove_if(armorName.begin(), armorName.end(),
-                                                           [](char c) { return !(std::isalnum(c) || std::isspace(c)); }),
-                                            armorName.end());
-                            std::string actionName(armorName);
-                            std::replace(actionName.begin(), actionName.end(), ' ', '_');
-                            std::string captured_category("OTHER");
-                            auto lambda = std::function<bool(RE::Actor * actor, std::string json)>(
-                                [captured_category, armorInv](RE::Actor *actor, std::string json) {
-                                    if (actor && armorInv) {
-                                        auto args =
-                                            RE::MakeFunctionArguments(std::move((RE::Actor *) actor), std::move(RE::BSFixedString(json)),
-                                                                      std::move((RE::TESForm *) armorInv));
-                                        auto engine = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-                                        if (!engine) {
-                                            return false;
-                                        }
-                                        RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> callback = nullptr;
-
-                                        engine->DispatchStaticCall("skynet_DeviousScript", "LockDeviceOnActor", args, callback);
-                                        return true;
-                                    }
-                                    return false;
-                                });
-                            std::string action = std::format("EQUIP_{}_{}", captured_category, actionName.c_str());
-                            std::string desc = std::format("Lock a {} on a target actor", armorName);
-
-                            PublicRegisterCPPAction(action, desc, AlwaysEligible, lambda, "", "CPP_NESTED_ACTION", 15, "{\"target\": \"Actor\"}",
-                                                    captured_category, captured_category, "");
-                            found = true;
+                        if (categories.empty()) {
+                            categories.insert("OTHER");
                         }
-
+                        for (auto &category: categories) {
+                            RegisterDevice(armorInv, category);
+                        }
                     }
 
                     //}
